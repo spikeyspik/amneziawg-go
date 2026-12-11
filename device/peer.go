@@ -30,6 +30,7 @@ type Peer struct {
 		val            conn.Endpoint
 		clearSrcOnTx   bool // signal to val.ClearSrc() prior to next packet transmission
 		disableRoaming bool
+		cleared        bool
 	}
 
 	timers struct {
@@ -49,9 +50,10 @@ type Peer struct {
 	}
 
 	queue struct {
-		staged   chan *QueueOutboundElementsContainer // staged packets before a handshake is available
-		outbound *autodrainingOutboundQueue           // sequential ordering of udp transmission
-		inbound  *autodrainingInboundQueue            // sequential ordering of tun writing
+		staged        chan *QueueOutboundElementsContainer // staged packets before a handshake is available
+		stagedPackets atomic.Int32                         // packets in staged, kept near MaxStagedPackets by StagePackets
+		outbound      *autodrainingOutboundQueue           // sequential ordering of udp transmission
+		inbound       *autodrainingInboundQueue            // sequential ordering of tun writing
 	}
 
 	cookieGenerator             CookieGenerator

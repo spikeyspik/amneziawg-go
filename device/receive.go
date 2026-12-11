@@ -580,6 +580,9 @@ func (peer *Peer) RoutineSequentialReceiver(maxBatchSize int) {
 		}
 		if dataPacketReceived {
 			peer.timersDataReceived()
+			if cb := device.onDataReceived.Load(); cb != nil {
+				(*cb)(peer.handshake.remoteStatic)
+			}
 		}
 		if len(bufs) > 0 {
 			_, err := device.tun.device.Write(bufs, MessageTransportOffsetContent)

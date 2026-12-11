@@ -72,6 +72,45 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	return elem
 }
 
+// TryNewOutboundElement is NewOutboundElement without the wait. It returns
+// false if either pool is at capacity, giving back whatever it already took.
+func (device *Device) TryNewOutboundElement() (*QueueOutboundElement, bool) {
+	elem, ok := device.TryGetOutboundElement()
+	if !ok {
+		return nil, false
+	}
+	buffer, ok := device.TryGetMessageBuffer()
+	if !ok {
+		device.PutOutboundElement(elem)
+		return nil, false
+	}
+	elem.buffer = buffer
+	elem.nonce = 0
+	elem.padding = device.paddings.transport.Load()
+	elem.isKeepalive = false
+	// keypair and peer were cleared (if necessary) by clearPointers.
+	return elem, true
+}
+
+// outboundElementsContainer is GetOutboundElementsContainer when wait is true;
+// otherwise it is the Try variant and returns nil when the pool is at capacity.
+func (device *Device) outboundElementsContainer(wait bool) *QueueOutboundElementsContainer {
+	if wait {
+		return device.GetOutboundElementsContainer()
+	}
+	c, _ := device.TryGetOutboundElementsContainer()
+	return c
+}
+
+// putOutboundBatch returns a batch and its elements to the pools.
+func (device *Device) putOutboundBatch(c *QueueOutboundElementsContainer) {
+	for _, elem := range c.elems {
+		device.PutMessageBuffer(elem.buffer)
+		device.PutOutboundElement(elem)
+	}
+	device.PutOutboundElementsContainer(c)
+}
+
 // clearPointers clears elem fields that contain pointers.
 // This makes the garbage collector's life easier and
 // avoids accidentally keeping other objects around unnecessarily.
@@ -83,26 +122,56 @@ func (elem *QueueOutboundElement) clearPointers() {
 	elem.peer = nil
 }
 
-/* Queues a keepalive if no packets are queued for peer
+/* Queues a keepalive if no packets are queued for peer.
+ *
+ * Runs from timer callbacks, so nothing on its path may wait: see
+ * sendStagedPackets.
  */
 func (peer *Peer) SendKeepalive() {
 	if len(peer.queue.staged) == 0 && peer.isRunning.Load() {
-		elem := peer.device.NewOutboundElement()
-		elem.isKeepalive = true
-		elemsContainer := peer.device.GetOutboundElementsContainer()
-		elemsContainer.elems = append(elemsContainer.elems, elem)
-		select {
-		case peer.queue.staged <- elemsContainer:
-			peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
-		default:
-			peer.device.PutMessageBuffer(elem.buffer)
-			peer.device.PutOutboundElement(elem)
-			peer.device.PutOutboundElementsContainer(elemsContainer)
-		}
+		peer.stageKeepalive()
 	}
-	peer.SendStagedPackets()
+	peer.sendStagedPackets(false)
 }
 
+// stageKeepalive queues one keepalive packet, or gives up if the buffer pool is
+// at capacity.
+//
+// Giving up matters: the keepalive timers call this from a timer callback, which
+// holds that timer's runningLock for the whole of the call. Timer.DelSync waits
+// on the same lock, so a callback parked in the pool blocks Peer.Stop, and with
+// it RemovePeer and Device.Close - the very operations that would return staged
+// buffers to the pool and let it drain. A keepalive is best effort, so dropping
+// one costs nothing and the next tick retries.
+func (peer *Peer) stageKeepalive() {
+	elem, ok := peer.device.TryNewOutboundElement()
+	if !ok {
+		peer.device.log.Verbosef("%v - Skipping keepalive, buffer pool exhausted", peer)
+		return
+	}
+	elem.isKeepalive = true
+	elemsContainer, ok := peer.device.TryGetOutboundElementsContainer()
+	if !ok {
+		peer.device.PutMessageBuffer(elem.buffer)
+		peer.device.PutOutboundElement(elem)
+		peer.device.log.Verbosef("%v - Skipping keepalive, buffer pool exhausted", peer)
+		return
+	}
+	elemsContainer.elems = append(elemsContainer.elems, elem)
+	select {
+	case peer.queue.staged <- elemsContainer:
+		peer.queue.stagedPackets.Add(1)
+		peer.device.log.Verbosef("%v - Sending keepalive packet", peer)
+	default:
+		peer.device.putOutboundBatch(elemsContainer)
+	}
+}
+
+// SendHandshakeInitiation sends a handshake initiation, rate-limited to one per
+// RekeyTimeout. A call that is not a retry starts a fresh negotiation and resets
+// the attempt counter expiredRetransmitHandshake uses to give up; a retry keeps
+// counting towards that limit. This matches the kernel's
+// wg_packet_send_queued_handshake_initiation.
 func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	if !isRetry {
 		peer.timers.handshakeAttempts.Store(0)
@@ -126,6 +195,12 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.handshake.lastSentHandshake = time.Now()
 	peer.handshake.mutex.Unlock()
 
+	return peer.sendHandshakeInitiation()
+}
+
+// sendHandshakeInitiation transmits the initiation; the caller owns the
+// RekeyTimeout throttle and lastSentHandshake.
+func (peer *Peer) sendHandshakeInitiation() error {
 	peer.device.log.Verbosef("%v - Sending handshake initiation", peer)
 
 	msg, err := peer.device.CreateMessageInitiation(peer)
@@ -181,6 +256,28 @@ func (peer *Peer) SendHandshakeInitiation(isRetry bool) error {
 	peer.timersHandshakeInitiated()
 
 	return err
+}
+
+// needsHandshake reports whether the peer lacks a usable session, i.e. a new
+// handshake is required before traffic can flow.
+func (peer *Peer) needsHandshake() bool {
+	keypair := peer.keypairs.Current()
+	return keypair == nil ||
+		keypair.sendNonce.Load() >= RejectAfterMessages ||
+		time.Since(keypair.created) >= peer.device.keychainExpireTime()
+}
+
+// SendHandshakeInitiationOnEndpointChange starts a fresh handshake from the new
+// endpoint, skipping the RekeyTimeout throttle since any in-flight retry is
+// timed against the old address.
+func (peer *Peer) SendHandshakeInitiationOnEndpointChange() error {
+	peer.timers.handshakeAttempts.Store(0)
+
+	peer.handshake.mutex.Lock()
+	peer.handshake.lastSentHandshake = time.Now()
+	peer.handshake.mutex.Unlock()
+
+	return peer.sendHandshakeInitiation()
 }
 
 func (peer *Peer) SendHandshakeResponse() error {
@@ -409,26 +506,57 @@ func (device *Device) RoutineReadFromTUN() {
 	}
 }
 
+// StagePackets queues a batch behind the peer's pending handshake. Like the
+// kernel's wg_xmit it keeps at most MaxStagedPackets packets per peer, dropping
+// the oldest to make room before the new batch goes in. Without the bound a
+// peer that never completes its handshake pins a whole batch per queue slot -
+// thousands of buffers with GSO-sized batches - and drains a capped pool for
+// every other peer on the device.
 func (peer *Peer) StagePackets(elems *QueueOutboundElementsContainer) {
+	for peer.queue.stagedPackets.Load() > MaxStagedPackets {
+		if !peer.dropOldestStaged() {
+			break
+		}
+	}
+	n := int32(len(elems.elems))
 	for {
+		peer.queue.stagedPackets.Add(n)
 		select {
 		case peer.queue.staged <- elems:
 			return
 		default:
+			peer.queue.stagedPackets.Add(-n)
 		}
-		select {
-		case tooOld := <-peer.queue.staged:
-			for _, elem := range tooOld.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
-			}
-			peer.device.PutOutboundElementsContainer(tooOld)
-		default:
-		}
+		peer.dropOldestStaged()
 	}
 }
 
+// dropOldestStaged discards the oldest staged batch, returning its buffers to
+// the pool. It reports false if nothing was staged.
+func (peer *Peer) dropOldestStaged() bool {
+	select {
+	case tooOld := <-peer.queue.staged:
+		peer.queue.stagedPackets.Add(-int32(len(tooOld.elems)))
+		peer.device.putOutboundBatch(tooOld)
+		return true
+	default:
+		return false
+	}
+}
+
+// SendStagedPackets hands the staged packets to the encryption and
+// transmission queues, waiting for room when they are full.
 func (peer *Peer) SendStagedPackets() {
+	peer.sendStagedPackets(true)
+}
+
+// sendStagedPackets is SendStagedPackets with waiting optional. With wait false
+// nothing on the path blocks: a pool or queue that is full drops the batch, the
+// way the kernel drops when GFP_ATOMIC fails or the crypt ring refuses a packet.
+// Timer callbacks need this mode - they hold the timer's runningLock for the
+// whole call, and a callback parked on a pool or queue blocks Timer.DelSync, and
+// with it Peer.Stop, RemovePeer and Device.Close.
+func (peer *Peer) sendStagedPackets(wait bool) {
 top:
 	if len(peer.queue.staged) == 0 || !peer.device.isUp() {
 		return
@@ -444,6 +572,7 @@ top:
 		var elemsContainerOOO *QueueOutboundElementsContainer
 		select {
 		case elemsContainer := <-peer.queue.staged:
+			peer.queue.stagedPackets.Add(-int32(len(elemsContainer.elems)))
 			i := 0
 			for _, elem := range elemsContainer.elems {
 				elem.peer = peer
@@ -451,7 +580,12 @@ top:
 				if elem.nonce >= RejectAfterMessages {
 					keypair.sendNonce.Store(RejectAfterMessages)
 					if elemsContainerOOO == nil {
-						elemsContainerOOO = peer.device.GetOutboundElementsContainer()
+						elemsContainerOOO = peer.device.outboundElementsContainer(wait)
+					}
+					if elemsContainerOOO == nil {
+						peer.device.PutMessageBuffer(elem.buffer)
+						peer.device.PutOutboundElement(elem)
+						continue
 					}
 					elemsContainerOOO.elems = append(elemsContainerOOO.elems, elem)
 					continue
@@ -476,14 +610,9 @@ top:
 
 			// add to parallel and sequential queue
 			if peer.isRunning.Load() {
-				peer.queue.outbound.c <- elemsContainer
-				peer.device.queue.encryption.c <- elemsContainer
+				peer.enqueueOutbound(elemsContainer, wait)
 			} else {
-				for _, elem := range elemsContainer.elems {
-					peer.device.PutMessageBuffer(elem.buffer)
-					peer.device.PutOutboundElement(elem)
-				}
-				peer.device.PutOutboundElementsContainer(elemsContainer)
+				peer.device.putOutboundBatch(elemsContainer)
 			}
 
 			if elemsContainerOOO != nil {
@@ -495,18 +624,41 @@ top:
 	}
 }
 
-func (peer *Peer) FlushStagedPackets() {
-	for {
-		select {
-		case elemsContainer := <-peer.queue.staged:
-			for _, elem := range elemsContainer.elems {
-				peer.device.PutMessageBuffer(elem.buffer)
-				peer.device.PutOutboundElement(elem)
-			}
-			peer.device.PutOutboundElementsContainer(elemsContainer)
-		default:
-			return
+// enqueueOutbound hands a nonce-assigned batch to the sequential sender and
+// then to the encryption workers. With wait false a full queue drops the batch
+// instead. If the sender already holds it, the batch is emptied and unlocked so
+// the sender passes over it - the kernel marks such a packet PACKET_STATE_DEAD
+// for the same reason.
+func (peer *Peer) enqueueOutbound(elemsContainer *QueueOutboundElementsContainer, wait bool) {
+	if wait {
+		peer.queue.outbound.c <- elemsContainer
+		peer.device.queue.encryption.c <- elemsContainer
+		return
+	}
+	select {
+	case peer.queue.outbound.c <- elemsContainer:
+	default:
+		peer.device.log.Verbosef("%v - Dropping %d packets, outbound queue full", peer, len(elemsContainer.elems))
+		peer.device.putOutboundBatch(elemsContainer)
+		return
+	}
+	select {
+	case peer.device.queue.encryption.c <- elemsContainer:
+	default:
+		peer.device.log.Verbosef("%v - Dropping %d packets, encryption queue full", peer, len(elemsContainer.elems))
+		for i, elem := range elemsContainer.elems {
+			peer.device.PutMessageBuffer(elem.buffer)
+			peer.device.PutOutboundElement(elem)
+			elemsContainer.elems[i] = nil
 		}
+		elemsContainer.elems = elemsContainer.elems[:0]
+		elemsContainer.Unlock()
+	}
+}
+
+// FlushStagedPackets drops every staged packet and returns its buffers.
+func (peer *Peer) FlushStagedPackets() {
+	for peer.dropOldestStaged() {
 	}
 }
 
@@ -686,8 +838,14 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 			device.PutOutboundElementsContainer(elemsContainer)
 			continue
 		}
-		dataSent := false
 		elemsContainer.Lock()
+		if len(elemsContainer.elems) == 0 {
+			// enqueueOutbound emptied the batch because the encryption queue was
+			// full: nothing to send, and no timer to touch.
+			device.PutOutboundElementsContainer(elemsContainer)
+			continue
+		}
+		dataSent := false
 		for _, elem := range elemsContainer.elems {
 			if elem.packet == nil {
 				// encryption failed
